@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 	"time"
@@ -124,11 +125,13 @@ func (w *Watchdog) checkNodeHealth(nd model.NodeDef, now time.Time) {
 var quotaThresholds = []int{100, 90, 80}
 
 func (w *Watchdog) checkNodeQuota(nd model.NodeDef, now time.Time) {
-	if nd.QuotaGB <= 0 {
-		return
-	}
 	nowCST := now.In(w.cst)
 	cycStart := billingCycleStart(nowCST, nd.ResetDay)
+	extraBytes := w.store.GetCycleExtraQuota(nd.ID, cycStart)
+	quotaBytes := nd.QuotaGB*bytesPerGB + extraBytes
+	if quotaBytes <= 0 {
+		return
+	}
 	rx, tx, err := w.store.GetTrafficSince(nd.ID, cycStart)
 	if err != nil {
 		return
@@ -138,7 +141,6 @@ func (w *Watchdog) checkNodeQuota(nd model.NodeDef, now time.Time) {
 	if usedBytes < 0 {
 		usedBytes = 0
 	}
-	quotaBytes := nd.QuotaGB * 1024 * 1024 * 1024
 	pct := float64(usedBytes) / float64(quotaBytes) * 100.0
 
 	hit := 0
@@ -160,15 +162,28 @@ func (w *Watchdog) checkNodeQuota(nd model.NodeDef, now time.Time) {
 			_ = w.store.MarkAlertEvent(nd.ID, fmt.Sprintf("quota_%d", th), cycStart)
 		}
 	}
-	usedGB := float64(usedBytes) / (1024 * 1024 * 1024)
+	usedGB := float64(usedBytes) / float64(bytesPerGB)
 	resetDay := nd.ResetDay
 	if resetDay <= 0 || resetDay > 28 {
 		resetDay = 1
 	}
+	quotaText := fmt.Sprintf("%.2f GB / %d GB (%.1f%%)", usedGB, nd.QuotaGB, pct)
+	if extraBytes > 0 {
+		quotaText = fmt.Sprintf("%.2f GB / %s (%.1f%%，含本期 +%s)", usedGB, formatGBShort(quotaBytes), pct, formatGBShort(extraBytes))
+	}
 	w.send(fmt.Sprintf(
-		"⚠️ <b>月流量配额预警 (%d%%)</b>\n节点：<b>%s</b>\n本周期已用：<code>%.2f GB / %d GB (%.1f%%)</code>\n周期起点：%s（每月 %d 日重置）\n时间：%s UTC+8",
-		hit, escHTML(nd.Name), usedGB, nd.QuotaGB, pct, cycStart, resetDay, nowCST.Format("2006-01-02 15:04:05"),
+		"⚠️ <b>月流量配额预警 (%d%%)</b>\n节点：<b>%s</b>\n本周期已用：<code>%s</code>\n周期起点：%s（每月 %d 日重置）\n时间：%s UTC+8",
+		hit, escHTML(nd.Name), quotaText, cycStart, resetDay, nowCST.Format("2006-01-02 15:04:05"),
 	))
+}
+
+func formatGBShort(bytes int64) string {
+	gb := float64(bytes) / float64(bytesPerGB)
+	if math.Abs(gb-math.Round(gb)) < 1e-6 {
+		return fmt.Sprintf("%.0f GB", math.Round(gb))
+	}
+	s := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", gb), "0"), ".")
+	return s + " GB"
 }
 
 func (w *Watchdog) checkNodeExpiry(nd model.NodeDef, now time.Time) {

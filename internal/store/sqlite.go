@@ -14,6 +14,8 @@ import (
 
 var ErrNodeRetired = errors.New("node retired")
 
+var cstZone = time.FixedZone("CST", 8*3600)
+
 type Store struct {
 	db *sql.DB
 }
@@ -89,6 +91,20 @@ func (s *Store) initSchema() error {
 			last_seen INTEGER NOT NULL,
 			PRIMARY KEY (node_id, ip)
 		);`,
+		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+		`CREATE TABLE IF NOT EXISTS client_ip_counter_state (
+			node_id TEXT NOT NULL, ip TEXT NOT NULL, epoch TEXT NOT NULL,
+			last_rx INTEGER NOT NULL DEFAULT 0, last_tx INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL, PRIMARY KEY(node_id, ip));`,
+		`CREATE TABLE IF NOT EXISTS client_ip_daily (
+			node_id TEXT NOT NULL, date TEXT NOT NULL, ip TEXT NOT NULL,
+			rx_bytes INTEGER NOT NULL DEFAULT 0, tx_bytes INTEGER NOT NULL DEFAULT 0,
+			PRIMARY KEY(node_id, date, ip));`,
+		`CREATE INDEX IF NOT EXISTS idx_client_ip_daily_node_date ON client_ip_daily(node_id, date);`,
+		`CREATE TABLE IF NOT EXISTS client_ip_live (
+			node_id TEXT NOT NULL, ip TEXT NOT NULL, active_conns INTEGER NOT NULL DEFAULT 0,
+			rx_bps REAL NOT NULL DEFAULT 0, tx_bps REAL NOT NULL DEFAULT 0,
+			last_seen INTEGER NOT NULL, PRIMARY KEY(node_id, ip));`,
 		`CREATE TABLE IF NOT EXISTS ip_geo_cache (
 			ip TEXT PRIMARY KEY,
 			region TEXT NOT NULL,
@@ -98,6 +114,13 @@ func (s *Store) initSchema() error {
 			node_id TEXT NOT NULL,
 			cycle_start TEXT NOT NULL,
 			base_bytes INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL,
+			PRIMARY KEY (node_id, cycle_start)
+		);`,
+		`CREATE TABLE IF NOT EXISTS cycle_extra_quota (
+			node_id TEXT NOT NULL,
+			cycle_start TEXT NOT NULL,
+			extra_bytes INTEGER NOT NULL DEFAULT 0,
 			updated_at INTEGER NOT NULL,
 			PRIMARY KEY (node_id, cycle_start)
 		);`,
@@ -185,7 +208,7 @@ func (s *Store) IngestReport(r model.AgentReport) error {
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
-	date := time.Unix(now, 0).Format("2006-01-02")
+	date := time.Unix(now, 0).In(cstZone).Format("2006-01-02")
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -248,31 +271,41 @@ func (s *Store) IngestReport(r model.AgentReport) error {
 		return err
 	}
 
-	// Mark previously active connections for this node to 0 before updating current active clients
-	if _, err := tx.Exec(`UPDATE client_ip_traffic SET active_conns=0, rx_bps=0, tx_bps=0 WHERE node_id=?`, r.NodeID); err != nil {
+	if _, err := tx.Exec(`UPDATE client_ip_live SET active_conns=0, rx_bps=0, tx_bps=0 WHERE node_id=?`, r.NodeID); err != nil {
 		return err
+	}
+	packet := r.ClientTrafficSource == "packet" && r.ClientTrafficEpoch != ""
+	if packet {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES('client_traffic_v2_since',?)`, date); err != nil {
+			return err
+		}
 	}
 	for _, c := range r.Clients {
 		var dRx, dTx int64
-		if c.SessionRx > 0 || c.SessionTx > 0 {
+		if packet {
 			var derr error
-			dRx, dTx, derr = applyMonotonicDelta(tx, "client_ip:"+r.NodeID, c.IP, c.SessionRx, c.SessionTx, now)
+			dRx, dTx, derr = applyEpochCounterDelta(tx, r.NodeID, c.IP, r.ClientTrafficEpoch, c.SessionRx, c.SessionTx, now)
 			if derr != nil {
 				return derr
 			}
+			if dRx > 0 || dTx > 0 {
+				if _, err := tx.Exec(`INSERT INTO client_ip_daily(node_id,date,ip,rx_bytes,tx_bytes) VALUES(?,?,?,?,?)
+				ON CONFLICT(node_id,date,ip) DO UPDATE SET rx_bytes=rx_bytes+excluded.rx_bytes, tx_bytes=tx_bytes+excluded.tx_bytes`, r.NodeID, date, c.IP, dRx, dTx); err != nil {
+					return err
+				}
+			}
 		}
-		if _, err := tx.Exec(`
-			INSERT INTO client_ip_traffic(node_id, ip, active_conns, rx_bps, tx_bps, total_rx, total_tx, last_seen)
-			VALUES(?,?,?,?,?,?,?,?)
-			ON CONFLICT(node_id, ip) DO UPDATE SET
-				active_conns=excluded.active_conns,
-				rx_bps=excluded.rx_bps,
-				tx_bps=excluded.tx_bps,
-				total_rx=total_rx + excluded.total_rx,
-				total_tx=total_tx + excluded.total_tx,
-				last_seen=excluded.last_seen
-		`, r.NodeID, c.IP, c.ActiveConns, c.RxBps, c.TxBps, dRx, dTx, now); err != nil {
-			return err
+		if c.ActiveConns > 0 || dRx > 0 || dTx > 0 {
+			rxBps, txBps := 0.0, 0.0
+			if packet {
+				rxBps, txBps = c.RxBps, c.TxBps
+			}
+			if _, err := tx.Exec(`INSERT INTO client_ip_live(node_id,ip,active_conns,rx_bps,tx_bps,last_seen)
+			VALUES(?,?,?,?,?,?) ON CONFLICT(node_id,ip) DO UPDATE SET
+			active_conns=excluded.active_conns, rx_bps=excluded.rx_bps, tx_bps=excluded.tx_bps, last_seen=excluded.last_seen`,
+				r.NodeID, c.IP, c.ActiveConns, rxBps, txBps, now); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -309,7 +342,7 @@ func (s *Store) SaveProbes(nodeID string, probes []model.ProbeEntry) error {
 }
 
 func (s *Store) GetDailyTraffic(nodeID string, days int) ([]model.DailyTraffic, error) {
-	startDate := time.Now().AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	startDate := time.Now().In(cstZone).AddDate(0, 0, -(days - 1)).Format("2006-01-02")
 	var rows *sql.Rows
 	var err error
 	if nodeID == "" {
@@ -339,7 +372,7 @@ func (s *Store) GetDailyTraffic(nodeID string, days int) ([]model.DailyTraffic, 
 
 	out := make([]model.DailyTraffic, 0, days)
 	for i := days - 1; i >= 0; i-- {
-		dt := time.Now().AddDate(0, 0, -i).Format("2006-01-02")
+		dt := time.Now().In(cstZone).AddDate(0, 0, -i).Format("2006-01-02")
 		if v, ok := byDate[dt]; ok {
 			out = append(out, v)
 		} else {
@@ -410,37 +443,7 @@ func (s *Store) GetProbes(nodeID string) ([]model.ProbeEntry, error) {
 }
 
 func (s *Store) GetClients(nodeID string, limit int) ([]model.ClientIPStat, error) {
-	var rows *sql.Rows
-	var err error
-	if nodeID == "" {
-		rows, err = s.db.Query(`
-			SELECT node_id, ip, active_conns, rx_bps, tx_bps, total_rx, total_tx, last_seen
-			FROM client_ip_traffic WHERE node_id NOT IN (SELECT node_id FROM retired_nodes)
-			ORDER BY active_conns DESC, (total_rx+total_tx) DESC, last_seen DESC
-			LIMIT ?`, limit)
-	} else {
-		rows, err = s.db.Query(`
-			SELECT node_id, ip, active_conns, rx_bps, tx_bps, total_rx, total_tx, last_seen
-			FROM client_ip_traffic WHERE node_id=?
-			ORDER BY active_conns DESC, (total_rx+total_tx) DESC, last_seen DESC
-			LIMIT ?`, nodeID, limit)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []model.ClientIPStat
-	for rows.Next() {
-		var c model.ClientIPStat
-		var ts int64
-		if err := rows.Scan(&c.NodeID, &c.IP, &c.ActiveConns, &c.RxBps, &c.TxBps, &c.TotalRx, &c.TotalTx, &ts); err != nil {
-			return nil, err
-		}
-		c.LastSeen = time.Unix(ts, 0)
-		out = append(out, c)
-	}
-	return out, nil
+	return s.GetClientsSince(nodeID, "", limit)
 }
 
 func (s *Store) GetGeo(ip string) (string, bool) {
@@ -523,6 +526,23 @@ func (s *Store) MarkAlertEvent(nodeID, kind, cycleKey string) error {
 	return err
 }
 
+func (s *Store) ClearAlertEvents(nodeID, cycleKey string, kinds []string) error {
+	if len(kinds) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, kind := range kinds {
+		if _, err := tx.Exec(`DELETE FROM alert_events WHERE node_id=? AND kind=? AND cycle_key=?`, nodeID, kind, cycleKey); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // RetireNode keeps historical records while rejecting further reports.
 func (s *Store) RetireNode(nodeID string) (bool, error) {
 	result, err := s.db.Exec(`INSERT OR IGNORE INTO retired_nodes(node_id, retired_at)
@@ -563,6 +583,43 @@ func (s *Store) GetCycleCalibration(nodeID, cycleStart string) int64 {
 	var b int64
 	_ = s.db.QueryRow(`SELECT base_bytes FROM cycle_calibration WHERE node_id=? AND cycle_start=?`, nodeID, cycleStart).Scan(&b)
 	return b
+}
+
+func (s *Store) GetCycleExtraQuota(nodeID, cycleStart string) int64 {
+	var b int64
+	_ = s.db.QueryRow(`SELECT extra_bytes FROM cycle_extra_quota WHERE node_id=? AND cycle_start=?`, nodeID, cycleStart).Scan(&b)
+	if b < 0 {
+		return 0
+	}
+	return b
+}
+
+func (s *Store) AddCycleExtraQuota(nodeID, cycleStart string, deltaBytes int64) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var cur int64
+	err = tx.QueryRow(`SELECT extra_bytes FROM cycle_extra_quota WHERE node_id=? AND cycle_start=?`, nodeID, cycleStart).Scan(&cur)
+	if err != nil && err != sql.ErrNoRows {
+		return 0, err
+	}
+	next := cur + deltaBytes
+	if next < 0 {
+		next = 0
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO cycle_extra_quota(node_id, cycle_start, extra_bytes, updated_at) VALUES(?,?,?,?)
+		ON CONFLICT(node_id, cycle_start) DO UPDATE SET extra_bytes=excluded.extra_bytes, updated_at=excluded.updated_at
+	`, nodeID, cycleStart, next, time.Now().Unix()); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return next, nil
 }
 
 func (s *Store) EnsureAlertChat(chatID int64) {

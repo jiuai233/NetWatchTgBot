@@ -44,6 +44,8 @@ func main() {
 		runAgent(os.Args[2:])
 	case "calibrate":
 		runCalibrate(os.Args[2:])
+	case "addquota":
+		runAddQuota(os.Args[2:])
 	case "retire":
 		runRetire(os.Args[2:])
 	default:
@@ -239,8 +241,11 @@ func runMaster(args []string) {
 	}()
 
 	// Optional local collector on master node itself
+	localDone := make(chan struct{})
 	if cfg.LocalCollector.Enabled {
-		go runLocalCollector(ctx, cfg, st)
+		go func() { defer close(localDone); runLocalCollector(ctx, cfg, st) }()
+	} else {
+		close(localDone)
 	}
 
 	// Periodic Globalping Guangdong probe every 30 minutes
@@ -276,6 +281,7 @@ func runMaster(args []string) {
 
 	<-ctx.Done()
 	_ = srv.Shutdown(context.Background())
+	<-localDone
 }
 
 func runLocalCollector(ctx context.Context, cfg *config.Config, st *store.Store) {
@@ -291,6 +297,15 @@ func runLocalCollector(ctx context.Context, cfg *config.Config, st *store.Store)
 		ClashSecret:  cfg.LocalCollector.ClashSecret,
 		LocalTargets: targets,
 	})
+	col.Start(ctx)
+	defer func() {
+		if err := st.IngestReport(col.Collect(false)); err != nil {
+			log.Printf("local final ingest: %v", err)
+		}
+		if err := col.Close(); err != nil {
+			log.Printf("packet counter close: %v", err)
+		}
+	}()
 	go col.StartProbeLoop(ctx, 20*time.Second)
 
 	// Warm up baseline CPU/net
@@ -359,6 +374,40 @@ func runCalibrate(args []string) {
 		log.Fatal(err)
 	}
 	fmt.Printf("calibrated %s to %.2f GB\n", *nodeID, gbVal)
+}
+
+func runAddQuota(args []string) {
+	fs := flag.NewFlagSet("addquota", flag.ExitOnError)
+	cfgPath := fs.String("config", "config.yaml", "path to config.yaml")
+	nodeID := fs.String("node", "", "exact node id")
+	gbStr := fs.String("gb", "", "delta GB to add in current billing cycle (negative to subtract)")
+	_ = fs.Parse(args)
+
+	if *nodeID == "" || *gbStr == "" {
+		log.Fatal("usage: netwatch addquota -config config.yaml -node vps-154 -gb 200")
+	}
+	deltaGB, err := strconv.ParseFloat(*gbStr, 64)
+	if err != nil || math.IsNaN(deltaGB) || math.IsInf(deltaGB, 0) || deltaGB == 0 {
+		log.Fatalf("invalid gb delta: %s", *gbStr)
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer st.Close()
+	agg := service.NewAggregator(cfg, st)
+	res, err := agg.AddNodeCycleQuotaGB(*nodeID, deltaGB)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("updated %s (%s): effective=%s (base=%s extra=%s) used=%s (%.1f%%) cycle=%s\n",
+		res.NodeID, res.NodeName,
+		collector.FormatBytes(res.EffectiveBytes), collector.FormatBytes(res.BaseQuotaBytes), collector.FormatBytes(res.ExtraQuotaBytes),
+		collector.FormatBytes(res.UsedBytes), res.UsedPct, res.CycleStart)
 }
 
 func clientIPFromReq(r *http.Request) string {

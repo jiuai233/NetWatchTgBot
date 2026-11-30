@@ -12,6 +12,22 @@ import (
 	"netwatch/internal/store"
 )
 
+const bytesPerGB int64 = 1024 * 1024 * 1024
+
+var cstZone = time.FixedZone("CST", 8*3600)
+
+type CycleQuotaUpdate struct {
+	NodeID          string
+	NodeName        string
+	CycleStart      string
+	ResetDay        int
+	BaseQuotaBytes  int64
+	ExtraQuotaBytes int64
+	EffectiveBytes  int64
+	UsedBytes       int64
+	UsedPct         float64
+}
+
 type Aggregator struct {
 	cfg   *config.Config
 	store *store.Store
@@ -40,6 +56,7 @@ func (a *Aggregator) ActiveNodes() []model.NodeDef {
 
 func (a *Aggregator) BuildOverview(period string) (model.OverviewView, error) {
 	now := time.Now()
+	nowCST := now.In(cstZone)
 	periodLabel := "本月"
 	if period == "today" {
 		periodLabel = "今天"
@@ -60,6 +77,7 @@ func (a *Aggregator) BuildOverview(period string) (model.OverviewView, error) {
 	var totalQuota, totalUsed, cycleRx, cycleTx, totalCycleWithBase int64
 	var curBps float64
 	nodes := make([]model.NodeSummary, 0, len(allNodes))
+	var topClients []model.ClientIPStat
 	nodeNames := make(map[string]string, len(allNodes))
 	resetDay := 1
 	expireDate := "--"
@@ -74,11 +92,17 @@ func (a *Aggregator) BuildOverview(period string) (model.OverviewView, error) {
 				expireDate = nd.ExpireDate
 			}
 		}
-		startDate := periodStart(now, period, nd.ResetDay)
+		startDate := periodStart(nowCST, period, nd.ResetDay)
+		clients, err := a.store.GetClientsSince(nd.ID, startDate, 12)
+		if err != nil {
+			return model.OverviewView{}, err
+		}
+		topClients = append(topClients, clients...)
 		rx, tx, _ := a.store.GetTrafficSince(nd.ID, startDate)
-		cycStart := billingCycleStart(now, nd.ResetDay)
+		cycStart := billingCycleStart(nowCST, nd.ResetDay)
 		crx, ctx, _ := a.store.GetTrafficSince(nd.ID, cycStart)
 		calBase := a.store.GetCycleCalibration(nd.ID, cycStart)
+		extraQuota := a.store.GetCycleExtraQuota(nd.ID, cycStart)
 
 		periodBytes := rx + tx
 		cycleBytes := crx + ctx + calBase
@@ -99,38 +123,39 @@ func (a *Aggregator) BuildOverview(period string) (model.OverviewView, error) {
 		gdLat, gdLoss, gdTotal, gdOK := calcGDProbeAvg(probes)
 		proxyState := calcProxyState(gdLat, gdLoss, gdTotal, gdOK)
 		score, hLabel, hNote := calcHealth(online, proxyState, latest.CPUPct, latest.MemPct, latest.DiskPct, gdLat, gdLoss)
-		quotaBytes := nd.QuotaGB * 1024 * 1024 * 1024
+		quotaBytes := nd.QuotaGB*bytesPerGB + extraQuota
 
 		nodes = append(nodes, model.NodeSummary{
-			ID:           nd.ID,
-			Name:         nd.Name,
-			Host:         nd.Host,
-			Port:         nd.Port,
-			Protocol:     nd.Protocol,
-			Online:       online,
-			ProxyState:   proxyState,
-			HealthScore:  score,
-			HealthLabel:  hLabel,
-			HealthNote:   hNote,
-			CPUPct:       latest.CPUPct,
-			MemPct:       latest.MemPct,
-			DiskPct:      latest.DiskPct,
-			GDLatencyMs:  gdLat,
-			GDLossPct:    gdLoss,
-			GDProbeCount: gdTotal,
-			GDOkCount:    gdOK,
-			RxBps:        latest.RxBps,
-			TxBps:        latest.TxBps,
-			ActiveConns:  latest.ActiveConns,
-			QuotaBytes:   quotaBytes,
-			UsedBytes:    periodBytes,
-			CycleRxBytes: crx,
-			CycleTxBytes: ctx,
-			ResetDay:     nd.ResetDay,
-			ExpireDate:   nd.ExpireDate,
-			AutoRenew:    nd.AutoRenew,
-			BillingCycle: nd.BillingCycle,
-			UpdatedAt:    latest.Timestamp,
+			ID:              nd.ID,
+			Name:            nd.Name,
+			Host:            nd.Host,
+			Port:            nd.Port,
+			Protocol:        nd.Protocol,
+			Online:          online,
+			ProxyState:      proxyState,
+			HealthScore:     score,
+			HealthLabel:     hLabel,
+			HealthNote:      hNote,
+			CPUPct:          latest.CPUPct,
+			MemPct:          latest.MemPct,
+			DiskPct:         latest.DiskPct,
+			GDLatencyMs:     gdLat,
+			GDLossPct:       gdLoss,
+			GDProbeCount:    gdTotal,
+			GDOkCount:       gdOK,
+			RxBps:           latest.RxBps,
+			TxBps:           latest.TxBps,
+			ActiveConns:     latest.ActiveConns,
+			QuotaBytes:      quotaBytes,
+			ExtraQuotaBytes: extraQuota,
+			UsedBytes:       periodBytes,
+			CycleRxBytes:    crx,
+			CycleTxBytes:    ctx,
+			ResetDay:        nd.ResetDay,
+			ExpireDate:      nd.ExpireDate,
+			AutoRenew:       nd.AutoRenew,
+			BillingCycle:    nd.BillingCycle,
+			UpdatedAt:       latest.Timestamp,
 		})
 
 		totalQuota += quotaBytes
@@ -143,7 +168,7 @@ func (a *Aggregator) BuildOverview(period string) (model.OverviewView, error) {
 		}
 	}
 
-	topClients, _ := a.store.GetClients("", 12)
+	topClients = sortClients(topClients, 12)
 	a.enrichClients(topClients, nodeNames)
 	cycPct := billingCycleProgress(now, resetDay)
 	usedPct := 0.0
@@ -156,22 +181,23 @@ func (a *Aggregator) BuildOverview(period string) (model.OverviewView, error) {
 	}
 
 	return model.OverviewView{
-		Title:         "NetWatch 节点监控",
-		PeriodLabel:   periodLabel,
-		ResetDay:      resetDay,
-		ExpireDate:    expireDate,
-		TotalQuota:    totalQuota,
-		TotalUsed:     totalUsed,
-		CycleTx:       cycleTx,
-		CycleRx:       cycleRx,
-		CycleProgress: cycPct,
-		BudgetStatus:  budgetStatus,
-		CurrentBps:    curBps,
-		Daily30:       daily30,
-		SpeedHistory:  samples,
-		Nodes:         nodes,
-		TopClients:    topClients,
-		GeneratedAt:   now,
+		ClientAccountingSince: a.store.GetClientAccountingSince(),
+		Title:                 "NetWatch 节点监控",
+		PeriodLabel:           periodLabel,
+		ResetDay:              resetDay,
+		ExpireDate:            expireDate,
+		TotalQuota:            totalQuota,
+		TotalUsed:             totalUsed,
+		CycleTx:               cycleTx,
+		CycleRx:               cycleRx,
+		CycleProgress:         cycPct,
+		BudgetStatus:          budgetStatus,
+		CurrentBps:            curBps,
+		Daily30:               daily30,
+		SpeedHistory:          samples,
+		Nodes:                 nodes,
+		TopClients:            topClients,
+		GeneratedAt:           now,
 	}, nil
 }
 
@@ -205,7 +231,8 @@ func (a *Aggregator) BuildNodeDetail(nodeID, window string) (model.NodeDetailVie
 	if err != nil {
 		return model.NodeDetailView{}, err
 	}
-	clients, err := a.store.GetClients(target.ID, 12)
+	cycStart := billingCycleStart(now.In(cstZone), target.ResetDay)
+	clients, err := a.store.GetClientsSince(target.ID, cycStart, 12)
 	if err != nil {
 		return model.NodeDetailView{}, err
 	}
@@ -220,40 +247,41 @@ func (a *Aggregator) BuildNodeDetail(nodeID, window string) (model.NodeDetailVie
 	gdLat, gdLoss, gdTotal, gdOK := calcGDProbeAvg(probes)
 	proxyState := calcProxyState(gdLat, gdLoss, gdTotal, gdOK)
 	score, hLabel, hNote := calcHealth(online, proxyState, latest.CPUPct, latest.MemPct, latest.DiskPct, gdLat, gdLoss)
-	cycStart := billingCycleStart(now, target.ResetDay)
 	crx, ctx, _ := a.store.GetTrafficSince(target.ID, cycStart)
 	calBase := a.store.GetCycleCalibration(target.ID, cycStart)
+	extraQuota := a.store.GetCycleExtraQuota(target.ID, cycStart)
 
 	summary := model.NodeSummary{
-		ID:           target.ID,
-		Name:         target.Name,
-		Host:         target.Host,
-		Port:         target.Port,
-		Protocol:     target.Protocol,
-		Online:       online,
-		ProxyState:   proxyState,
-		HealthScore:  score,
-		HealthLabel:  hLabel,
-		HealthNote:   hNote,
-		CPUPct:       latest.CPUPct,
-		MemPct:       latest.MemPct,
-		DiskPct:      latest.DiskPct,
-		GDLatencyMs:  gdLat,
-		GDLossPct:    gdLoss,
-		GDProbeCount: gdTotal,
-		GDOkCount:    gdOK,
-		RxBps:        latest.RxBps,
-		TxBps:        latest.TxBps,
-		ActiveConns:  latest.ActiveConns,
-		QuotaBytes:   target.QuotaGB * 1024 * 1024 * 1024,
-		UsedBytes:    crx + ctx + calBase,
-		CycleRxBytes: crx,
-		CycleTxBytes: ctx,
-		ResetDay:     target.ResetDay,
-		ExpireDate:   target.ExpireDate,
-		AutoRenew:    target.AutoRenew,
-		BillingCycle: target.BillingCycle,
-		UpdatedAt:    latest.Timestamp,
+		ID:              target.ID,
+		Name:            target.Name,
+		Host:            target.Host,
+		Port:            target.Port,
+		Protocol:        target.Protocol,
+		Online:          online,
+		ProxyState:      proxyState,
+		HealthScore:     score,
+		HealthLabel:     hLabel,
+		HealthNote:      hNote,
+		CPUPct:          latest.CPUPct,
+		MemPct:          latest.MemPct,
+		DiskPct:         latest.DiskPct,
+		GDLatencyMs:     gdLat,
+		GDLossPct:       gdLoss,
+		GDProbeCount:    gdTotal,
+		GDOkCount:       gdOK,
+		RxBps:           latest.RxBps,
+		TxBps:           latest.TxBps,
+		ActiveConns:     latest.ActiveConns,
+		QuotaBytes:      target.QuotaGB*bytesPerGB + extraQuota,
+		ExtraQuotaBytes: extraQuota,
+		UsedBytes:       crx + ctx + calBase,
+		CycleRxBytes:    crx,
+		CycleTxBytes:    ctx,
+		ResetDay:        target.ResetDay,
+		ExpireDate:      target.ExpireDate,
+		AutoRenew:       target.AutoRenew,
+		BillingCycle:    target.BillingCycle,
+		UpdatedAt:       latest.Timestamp,
 	}
 
 	sort.Slice(probes, func(i, j int) bool {
@@ -264,18 +292,19 @@ func (a *Aggregator) BuildNodeDetail(nodeID, window string) (model.NodeDetailVie
 	})
 
 	return model.NodeDetailView{
-		Node:         summary,
-		WindowLabel:  wLabel,
-		ResourceHist: hist,
-		Daily7:       daily7,
-		Probes:       probes,
-		ClientIPs:    clients,
-		GeneratedAt:  now,
+		ClientAccountingSince: a.store.GetClientAccountingSince(),
+		Node:                  summary,
+		WindowLabel:           wLabel,
+		ResourceHist:          hist,
+		Daily7:                daily7,
+		Probes:                probes,
+		ClientIPs:             clients,
+		GeneratedAt:           now,
 	}, nil
 }
 
 func (a *Aggregator) CalibrateNodeMonthGB(nodeID string, targetGB float64) error {
-	now := time.Now()
+	now := time.Now().In(cstZone)
 	resetDay := 1
 	for _, nd := range a.ActiveNodes() {
 		if nd.ID == nodeID {
@@ -290,23 +319,114 @@ func (a *Aggregator) CalibrateNodeMonthGB(nodeID string, targetGB float64) error
 	if err != nil {
 		return err
 	}
-	targetBytes := int64(targetGB * 1024 * 1024 * 1024)
+	targetBytes := int64(math.Round(targetGB * float64(bytesPerGB)))
 	base := targetBytes - (crx + ctx)
 	return a.store.SetCycleCalibration(nodeID, cycStart, base)
 }
 
-func (a *Aggregator) AllClientsEnriched(limit int) ([]model.ClientIPStat, error) {
-	list, err := a.store.GetClients("", limit)
-	if err != nil {
-		return nil, err
+func (a *Aggregator) AddNodeCycleQuotaGB(nodeID string, deltaGB float64) (CycleQuotaUpdate, error) {
+	return a.addNodeCycleQuotaGBAt(nodeID, deltaGB, time.Now())
+}
+
+func (a *Aggregator) addNodeCycleQuotaGBAt(nodeID string, deltaGB float64, now time.Time) (CycleQuotaUpdate, error) {
+	var target *model.NodeDef
+	for _, nd := range a.ActiveNodes() {
+		if nd.ID == nodeID {
+			cp := nd
+			target = &cp
+			break
+		}
 	}
+	if target == nil {
+		return CycleQuotaUpdate{}, fmt.Errorf("node not found: %s", nodeID)
+	}
+	resetDay := target.ResetDay
+	if resetDay <= 0 || resetDay > 28 {
+		resetDay = 1
+	}
+	cycStart := billingCycleStart(now.In(cstZone), resetDay)
+	deltaBytes := int64(math.Round(deltaGB * float64(bytesPerGB)))
+	extraBytes, err := a.store.AddCycleExtraQuota(target.ID, cycStart, deltaBytes)
+	if err != nil {
+		return CycleQuotaUpdate{}, err
+	}
+
+	crx, ctx, err := a.store.GetTrafficSince(target.ID, cycStart)
+	if err != nil {
+		return CycleQuotaUpdate{}, err
+	}
+	calBase := a.store.GetCycleCalibration(target.ID, cycStart)
+	usedBytes := crx + ctx + calBase
+	if usedBytes < 0 {
+		usedBytes = 0
+	}
+
+	baseBytes := target.QuotaGB * bytesPerGB
+	effectiveBytes := baseBytes + extraBytes
+	var usedPct float64
+	if effectiveBytes > 0 {
+		usedPct = float64(usedBytes) / float64(effectiveBytes) * 100.0
+		var clearKinds []string
+		for _, th := range quotaThresholds {
+			if float64(th) > usedPct {
+				clearKinds = append(clearKinds, fmt.Sprintf("quota_%d", th))
+			}
+		}
+		if err := a.store.ClearAlertEvents(target.ID, cycStart, clearKinds); err != nil {
+			return CycleQuotaUpdate{}, err
+		}
+	}
+
+	return CycleQuotaUpdate{
+		NodeID:          target.ID,
+		NodeName:        target.Name,
+		CycleStart:      cycStart,
+		ResetDay:        resetDay,
+		BaseQuotaBytes:  baseBytes,
+		ExtraQuotaBytes: extraBytes,
+		EffectiveBytes:  effectiveBytes,
+		UsedBytes:       usedBytes,
+		UsedPct:         usedPct,
+	}, nil
+}
+
+func (a *Aggregator) AllClientsEnriched(limit int) ([]model.ClientIPStat, error) {
 	allNodes := a.ActiveNodes()
+	nowCST := time.Now().In(cstZone)
+	since := a.store.GetClientAccountingSince()
+	var list []model.ClientIPStat
 	nodeNames := make(map[string]string, len(allNodes))
 	for _, nd := range allNodes {
 		nodeNames[nd.ID] = nd.Name
+		clients, err := a.store.GetClientsSince(nd.ID, billingCycleStart(nowCST, nd.ResetDay), limit)
+		if err != nil {
+			return nil, err
+		}
+		for i := range clients {
+			clients[i].AccountingSince = since
+		}
+		list = append(list, clients...)
 	}
+	list = sortClients(list, limit)
 	a.enrichClients(list, nodeNames)
 	return list, nil
+}
+
+func sortClients(list []model.ClientIPStat, limit int) []model.ClientIPStat {
+	sort.SliceStable(list, func(i, j int) bool {
+		a, b := list[i], list[j]
+		if a.ActiveConns != b.ActiveConns {
+			return a.ActiveConns > b.ActiveConns
+		}
+		if a.TotalRx+a.TotalTx != b.TotalRx+b.TotalTx {
+			return a.TotalRx+a.TotalTx > b.TotalRx+b.TotalTx
+		}
+		return a.LastSeen.After(b.LastSeen)
+	})
+	if limit >= 0 && len(list) > limit {
+		list = list[:limit]
+	}
+	return list
 }
 
 func (a *Aggregator) enrichClients(list []model.ClientIPStat, nodeNames map[string]string) {
