@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -20,32 +21,34 @@ import (
 )
 
 type Options struct {
-	NodeID       string
-	Interface    string   // empty = auto-detect non-lo interfaces
-	WatchPorts   []int    // proxy ports to inspect active TCP/UDP peer IPs
-	ClashAPIURL  string   // optional e.g. http://127.0.0.1:9090
-	ClashSecret  string   // optional
-	LocalTargets []Target // optional local probes e.g. Cloudflare DNS, Google DNS
+	PacketCounter PacketCounter
+	NodeID        string
+	Interface     string   // empty = auto-detect non-lo interfaces
+	WatchPorts    []int    // proxy ports to inspect active TCP/UDP peer IPs
+	ClashAPIURL   string   // optional e.g. http://127.0.0.1:9090
+	ClashSecret   string   // optional
+	LocalTargets  []Target // optional local probes e.g. Cloudflare DNS, Google DNS
 }
 
 type Target = model.TargetDef
 
 type Collector struct {
-	opts      Options
-	mu        sync.Mutex
-	lastCPU   cpuTimes
-	hasCPU    bool
-	lastNet   netBytes
-	lastNetAt time.Time
-	lastIP    map[string]ipSnap
-	client    *http.Client
-	probeWin  *probe.RollingWindow
+	opts          Options
+	mu            sync.Mutex
+	lastCPU       cpuTimes
+	hasCPU        bool
+	lastNet       netBytes
+	lastNetAt     time.Time
+	packetCounter PacketCounter
+	clientRates   map[string]clientRateSample
+	client        *http.Client
+	probeWin      *probe.RollingWindow
 }
 
-type ipSnap struct {
-	rx int64
-	tx int64
-	at time.Time
+type clientRateSample struct {
+	epoch  string
+	rx, tx int64
+	at     time.Time
 }
 
 type cpuTimes struct {
@@ -59,11 +62,16 @@ type netBytes struct {
 }
 
 func New(opts Options) *Collector {
+	pc := opts.PacketCounter
+	if pc == nil {
+		pc = newPacketCounter(opts)
+	}
 	return &Collector{
-		opts:     opts,
-		lastIP:   make(map[string]ipSnap),
-		client:   &http.Client{Timeout: 3 * time.Second},
-		probeWin: probe.NewRollingWindow(),
+		opts:          opts,
+		packetCounter: pc,
+		clientRates:   make(map[string]clientRateSample),
+		client:        &http.Client{Timeout: 3 * time.Second},
+		probeWin:      probe.NewRollingWindow(),
 	}
 }
 
@@ -74,6 +82,7 @@ func (c *Collector) UpdateRuntime(watchPorts []int, targets []Target) {
 		cp := make([]int, len(watchPorts))
 		copy(cp, watchPorts)
 		c.opts.WatchPorts = cp
+		c.packetCounter.UpdatePorts(cp)
 	}
 	if targets != nil {
 		cp := make([]Target, len(targets))
@@ -81,6 +90,14 @@ func (c *Collector) UpdateRuntime(watchPorts []int, targets []Target) {
 		c.opts.LocalTargets = cp
 	}
 }
+
+func (c *Collector) Start(ctx context.Context) {
+	if err := c.packetCounter.Start(ctx); err != nil {
+		log.Printf("%v", err)
+	}
+}
+
+func (c *Collector) Close() error { return c.packetCounter.Close() }
 
 func (c *Collector) currentTargets() []Target {
 	c.mu.Lock()
@@ -135,7 +152,11 @@ func (c *Collector) Collect(withProbes bool) model.AgentReport {
 	c.lastNetAt = now
 	c.mu.Unlock()
 
-	clients, totalConns := c.collectClients()
+	clients, totalConns, snap := c.collectClients()
+	source := ""
+	if snap.Epoch != "" {
+		source = "packet"
+	}
 
 	var probes []model.ProbeEntry
 	if withProbes {
@@ -148,26 +169,29 @@ func (c *Collector) Collect(withProbes bool) model.AgentReport {
 	}
 
 	return model.AgentReport{
-		NodeID:      c.opts.NodeID,
-		Timestamp:   now,
-		CPUPct:      cpu,
-		MemPct:      mem,
-		DiskPct:     disk,
-		NetRxTotal:  rxTotal,
-		NetTxTotal:  txTotal,
-		RxBps:       rxBps,
-		TxBps:       txBps,
-		ActiveConns: totalConns,
-		Probes:      probes,
-		Clients:     clients,
+		ClientTrafficSource: source,
+		ClientTrafficEpoch:  snap.Epoch,
+		ClientPacketDrops:   snap.Drops,
+		NodeID:              c.opts.NodeID,
+		Timestamp:           now,
+		CPUPct:              cpu,
+		MemPct:              mem,
+		DiskPct:             disk,
+		NetRxTotal:          rxTotal,
+		NetTxTotal:          txTotal,
+		RxBps:               rxBps,
+		TxBps:               txBps,
+		ActiveConns:         totalConns,
+		Probes:              probes,
+		Clients:             clients,
 	}
 }
 
-func (c *Collector) collectClients() ([]model.ClientSample, int) {
+func (c *Collector) collectClients() ([]model.ClientSample, int, PacketSnapshot) {
 	byIP := make(map[string]*model.ClientSample)
 	totalConns := 0
 
-	// 1) Try Clash API /connections if configured (has per-IP traffic and speeds)
+	// Connection sources only establish liveness; bytes come exclusively from packets.
 	if c.opts.ClashAPIURL != "" {
 		if clashClients, n, ok := c.readClashConnections(); ok {
 			for _, cl := range clashClients {
@@ -202,17 +226,62 @@ func (c *Collector) collectClients() ([]model.ClientSample, int) {
 		}
 	}
 
+	active := make([]string, 0, len(byIP))
+	for ip, v := range byIP {
+		if v.ActiveConns > 0 {
+			active = append(active, ip)
+		}
+	}
+	if marker, ok := c.packetCounter.(interface{ MarkActive([]string) }); ok {
+		marker.MarkActive(active)
+	}
+	snap := c.packetCounter.Snapshot()
+	c.applyPacketSnapshot(byIP, snap, time.Now())
 	out := make([]model.ClientSample, 0, len(byIP))
 	for _, v := range byIP {
 		out = append(out, *v)
 	}
-	return out, totalConns
+	return out, totalConns, snap
+}
+
+func (c *Collector) applyPacketSnapshot(byIP map[string]*model.ClientSample, snap PacketSnapshot, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for ip := range c.clientRates {
+		if _, ok := snap.Entries[ip]; !ok {
+			delete(c.clientRates, ip)
+		}
+	}
+	if snap.Epoch == "" {
+		return
+	}
+	for ip, entry := range snap.Entries {
+		if !entry.Qualified {
+			continue
+		}
+		item := byIP[ip]
+		if item == nil {
+			item = &model.ClientSample{IP: ip}
+			byIP[ip] = item
+		}
+		item.SessionRx, item.SessionTx = entry.RxBytes, entry.TxBytes
+		item.RxBps, item.TxBps = 0, 0
+		prev, ok := c.clientRates[ip]
+		dt := now.Sub(prev.at).Seconds()
+		if ok && prev.epoch == snap.Epoch && dt > 0 {
+			if entry.RxBytes >= prev.rx {
+				item.RxBps = float64(entry.RxBytes-prev.rx) / dt
+			}
+			if entry.TxBytes >= prev.tx {
+				item.TxBps = float64(entry.TxBytes-prev.tx) / dt
+			}
+		}
+		c.clientRates[ip] = clientRateSample{epoch: snap.Epoch, rx: entry.RxBytes, tx: entry.TxBytes, at: now}
+	}
 }
 
 type clashConnResp struct {
 	Connections []struct {
-		Upload   int64 `json:"upload"`
-		Download int64 `json:"download"`
 		Metadata struct {
 			SourceIP string `json:"sourceIP"`
 		} `json:"metadata"`
@@ -242,40 +311,18 @@ func (c *Collector) readClashConnections() ([]model.ClientSample, int, bool) {
 	}
 	agg := make(map[string]*model.ClientSample)
 	for _, conn := range payload.Connections {
-		ip := strings.TrimSpace(conn.Metadata.SourceIP)
-		if ip == "" {
+		addr := net.ParseIP(strings.TrimSpace(conn.Metadata.SourceIP))
+		if addr == nil {
 			continue
 		}
+		ip := addr.String()
 		item, ok := agg[ip]
 		if !ok {
 			item = &model.ClientSample{IP: ip}
 			agg[ip] = item
 		}
 		item.ActiveConns++
-		item.SessionRx += conn.Download
-		item.SessionTx += conn.Upload
 	}
-	now := time.Now()
-	c.mu.Lock()
-	for ip, item := range agg {
-		if prev, ok := c.lastIP[ip]; ok {
-			dt := now.Sub(prev.at).Seconds()
-			if dt > 0 {
-				if item.SessionRx >= prev.rx {
-					item.RxBps = float64(item.SessionRx-prev.rx) / dt
-				} else {
-					item.RxBps = float64(item.SessionRx) / dt
-				}
-				if item.SessionTx >= prev.tx {
-					item.TxBps = float64(item.SessionTx-prev.tx) / dt
-				} else {
-					item.TxBps = float64(item.SessionTx) / dt
-				}
-			}
-		}
-		c.lastIP[ip] = ipSnap{rx: item.SessionRx, tx: item.SessionTx, at: now}
-	}
-	c.mu.Unlock()
 
 	out := make([]model.ClientSample, 0, len(agg))
 	for _, item := range agg {

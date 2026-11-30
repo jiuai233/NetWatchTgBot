@@ -289,7 +289,11 @@ func RenderOverviewPNG(v model.OverviewView, outPath string) error {
 		if exp == "" {
 			exp = "--"
 		}
-		dc.DrawString(fmt.Sprintf("每月 %d 日重置 · 到期 %s", nd.ResetDay, exp), rightX+20, ny+31)
+		meta := fmt.Sprintf("每月 %d 日重置 · 到期 %s", nd.ResetDay, exp)
+		if nd.ExtraQuotaBytes > 0 {
+			meta += " · 本期 +" + formatGBShort(nd.ExtraQuotaBytes)
+		}
+		dc.DrawString(meta, rightX+20, ny+31)
 		ny += 58
 	}
 

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"os"
@@ -15,7 +16,9 @@ import (
 	"strings"
 	"time"
 
+	"netwatch/internal/collector"
 	"netwatch/internal/config"
+	"netwatch/internal/model"
 	"netwatch/internal/probe"
 	"netwatch/internal/render"
 	"netwatch/internal/service"
@@ -129,6 +132,7 @@ func (b *Bot) registerMenu() {
 			{"command": "gd", "description": "📡 测广东三网延迟"},
 			{"command": "alert", "description": "🔔 开关节点异常告警"},
 			{"command": "chart", "description": "🖼 发送总览卡片图"},
+			{"command": "addquota", "description": "➕ 本周期加流量：/addquota 节点 GB"},
 			{"command": "retire", "description": "下线节点：/retire 节点ID"},
 		},
 	})
@@ -233,6 +237,44 @@ func (b *Bot) handleMessage(ctx context.Context, msg *tgMessage) {
 			return
 		}
 		b.sendText(msg.Chat.ID, fmt.Sprintf("已校准 <code>%s</code> 本周期已用流量为 <b>%.2f GB</b>", nodeID, gbVal))
+		b.sendOverview(ctx, msg.Chat.ID, 0)
+	case "/addquota", "/add":
+		if len(cmd) < 3 {
+			b.sendText(msg.Chat.ID, "用法：<code>/addquota 154 200</code>（为指定节点本周期增加 GB，填负数可扣回，下周期自动恢复原套餐）")
+			return
+		}
+		matched, matchErr := b.resolveActiveNode(cmd[1])
+		if matchErr != "" {
+			b.sendText(msg.Chat.ID, matchErr)
+			return
+		}
+		deltaGB, err := strconv.ParseFloat(cmd[2], 64)
+		if err != nil || math.IsNaN(deltaGB) || math.IsInf(deltaGB, 0) || deltaGB == 0 {
+			b.sendText(msg.Chat.ID, "流量数值格式不对，例如：<code>/addquota 154 200</code>（扣回填负数如 <code>-50</code>）")
+			return
+		}
+		res, err := b.agg.AddNodeCycleQuotaGB(matched.ID, deltaGB)
+		if err != nil {
+			b.sendText(msg.Chat.ID, "调整配额失败: "+err.Error())
+			return
+		}
+		rem := res.EffectiveBytes - res.UsedBytes
+		if rem < 0 {
+			rem = 0
+		}
+		sign := "+"
+		if deltaGB < 0 {
+			sign = ""
+		}
+		deltaStr := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", deltaGB), "0"), ".")
+		b.sendText(msg.Chat.ID, fmt.Sprintf(
+			"✅ 已更新 <b>%s</b>（<code>%s</code>）本周期流量配额\n本次变动：<code>%s%s GB</code>\n当前配额：<code>%s</code>（基础 %s + 本期加量 %s）\n本周期已用：<code>%s</code>（%.1f%%，剩 %s）\n周期起点：<code>%s</code>（每月 %d 日重置后自动恢复基础配额）",
+			escBotHTML(res.NodeName), escBotHTML(res.NodeID),
+			sign, deltaStr,
+			collector.FormatBytes(res.EffectiveBytes), collector.FormatBytes(res.BaseQuotaBytes), collector.FormatBytes(res.ExtraQuotaBytes),
+			collector.FormatBytes(res.UsedBytes), res.UsedPct, collector.FormatBytes(rem),
+			res.CycleStart, res.ResetDay,
+		))
 		b.sendOverview(ctx, msg.Chat.ID, 0)
 	default:
 		b.sendOverview(ctx, msg.Chat.ID, 0)
@@ -469,4 +511,45 @@ func (b *Bot) postJSON(method string, payload any) {
 	if err == nil {
 		resp.Body.Close()
 	}
+}
+
+func (b *Bot) resolveActiveNode(query string) (model.NodeDef, string) {
+	nodes := b.agg.ActiveNodes()
+	for _, nd := range nodes {
+		if nd.ID == query {
+			return nd, ""
+		}
+	}
+	var matches []model.NodeDef
+	qLow := strings.ToLower(query)
+	for _, nd := range nodes {
+		if strings.Contains(strings.ToLower(nd.ID), qLow) || strings.Contains(strings.ToLower(nd.Name), qLow) {
+			matches = append(matches, nd)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], ""
+	}
+	if len(matches) > 1 {
+		var opts []string
+		for _, nd := range matches {
+			opts = append(opts, fmt.Sprintf("<code>%s</code>（%s）", escBotHTML(nd.ID), escBotHTML(nd.Name)))
+		}
+		return model.NodeDef{}, "匹配到多个节点，请使用更精确的节点 ID：\n" + strings.Join(opts, "\n")
+	}
+	var avail []string
+	for _, nd := range nodes {
+		avail = append(avail, fmt.Sprintf("<code>%s</code>（%s）", escBotHTML(nd.ID), escBotHTML(nd.Name)))
+	}
+	if len(avail) == 0 {
+		return model.NodeDef{}, "当前没有活跃节点。"
+	}
+	return model.NodeDef{}, "未找到匹配节点，当前可选节点：\n" + strings.Join(avail, "\n")
+}
+
+func escBotHTML(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	return s
 }

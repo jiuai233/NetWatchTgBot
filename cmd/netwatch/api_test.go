@@ -45,6 +45,9 @@ func setupTestMasterHandler(t *testing.T) http.Handler {
 	if err := agg.SyncConfigNodes(); err != nil {
 		t.Fatalf("sync nodes: %v", err)
 	}
+	if _, err := agg.AddNodeCycleQuotaGB("vps-sg", 200); err != nil {
+		t.Fatalf("add extra quota: %v", err)
+	}
 	now := time.Now()
 	if err := st.IngestReport(model.AgentReport{
 		NodeID:      "vps-sg",
@@ -98,7 +101,9 @@ func TestReadOnlyAPIsAuthAndResponses(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &ov); err != nil {
 		t.Fatalf("decode overview: %v", err)
 	}
-	if len(ov.Nodes) != 1 || ov.Nodes[0].ID != "vps-sg" || !ov.Nodes[0].AutoRenew || ov.Nodes[0].BillingCycle != "monthly" {
+	const gb = int64(1024 * 1024 * 1024)
+	if len(ov.Nodes) != 1 || ov.Nodes[0].ID != "vps-sg" || !ov.Nodes[0].AutoRenew || ov.Nodes[0].BillingCycle != "monthly" ||
+		ov.Nodes[0].QuotaBytes != 1000*gb || ov.Nodes[0].ExtraQuotaBytes != 200*gb {
 		t.Fatalf("unexpected overview nodes: %+v", ov.Nodes)
 	}
 
@@ -114,7 +119,8 @@ func TestReadOnlyAPIsAuthAndResponses(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &det); err != nil {
 		t.Fatalf("decode detail: %v", err)
 	}
-	if det.Node.ID != "vps-sg" || len(det.Probes) != 1 || det.Probes[0].Name != "广东广州 · 电信" {
+	if det.Node.ID != "vps-sg" || len(det.Probes) != 1 || det.Probes[0].Name != "广东广州 · 电信" ||
+		det.Node.QuotaBytes != 1000*gb || det.Node.ExtraQuotaBytes != 200*gb {
 		t.Fatalf("unexpected detail: %+v", det)
 	}
 

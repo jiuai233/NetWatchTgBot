@@ -56,7 +56,7 @@ bash /tmp/nw-install.sh
 
 可选环境变量：
 - `PROBE_PORT`：主端口为 UDP 协议（如 Hysteria2）时，指定同机一个 TCP 端口供 Globalping TCPing 检测；留空或 `0` 时 UDP 协议自动退回 ICMP 探测。
-- `CLASH_API` / `CLASH_SECRET`：节点本机若启用 `sing-box` Clash API（如 `http://127.0.0.1:9090`），填入后可按客户端来源 IP 统计精确流量与实时速率。
+- `CLASH_API` / `CLASH_SECRET`：节点本机若启用 `sing-box` Clash API（如 `http://127.0.0.1:9090`），填入后可补充各客户端来源 IP 的实时活跃连接数（客户端字节流量与速率由 Linux 代理端口数据包计数器统计）。
 
 ---
 
@@ -89,4 +89,5 @@ bash /tmp/nw-install.sh
 - `/clients`：按 VPS 分组查看当前连入 IP、归属地与累计流量消耗
 - `/gd`：立即通过 Globalping 广州/深圳探针检测各节点延迟与连通性
 - `/set <节点ID> <已用GB>`：校准指定节点当前计费周期的已用流量（例如 `/set vps-154 320.4`）
+- `/addquota <节点ID或关键词> <增加GB>`：为指定节点当前计费周期增加临时流量配额（例如 `/addquota 154 200`，填负数如 `-50` 可扣回修正），同时自动重置高于新占比的本周期预警标记；下一计费周期自动恢复原固定月配额
 - `/retire <节点ID>`：下线节点，停止接收该节点上报和执行探测，保留历史数据（例如 `/retire vps-216`）。共用 Agent 密钥不能阻止持有者冒用其他节点 ID。

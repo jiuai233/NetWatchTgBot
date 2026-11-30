@@ -68,6 +68,25 @@ func NewRunner(cfg *config.Config, cfgPath, version string) *Runner {
 }
 
 func (r *Runner) Run(ctx context.Context) {
+	r.col.Start(ctx)
+	defer func() {
+		r.enqueue(r.col.Collect(false))
+		flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		r.mu.Lock()
+		r.nextRetryAt = time.Time{}
+		r.mu.Unlock()
+		for flushCtx.Err() == nil {
+			before := r.queueLen()
+			r.flush(flushCtx)
+			if r.queueLen() == 0 || r.queueLen() >= before {
+				break
+			}
+		}
+		if err := r.col.Close(); err != nil {
+			log.Printf("packet counter close: %v", err)
+		}
+	}()
 	go r.col.StartProbeLoop(ctx, probeSampleInterval)
 	go r.autoUpdateLoop(ctx)
 

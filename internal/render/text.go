@@ -2,6 +2,7 @@ package render
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -39,8 +40,12 @@ func RenderOverviewText(v model.OverviewView) string {
 			if rem < 0 {
 				rem = 0
 			}
-			fmt.Fprintf(&sb, "套餐：<code>%s</code> / <code>%s</code>（%.1f%% · 剩 %s）\n",
-				collector.FormatBytes(n.UsedBytes), collector.FormatBytes(n.QuotaBytes), pct, collector.FormatBytes(rem))
+			extraNote := ""
+			if n.ExtraQuotaBytes > 0 {
+				extraNote = fmt.Sprintf(" · 含本期 +%s", formatGBShort(n.ExtraQuotaBytes))
+			}
+			fmt.Fprintf(&sb, "套餐：<code>%s</code> / <code>%s</code>（%.1f%% · 剩 %s%s）\n",
+				collector.FormatBytes(n.UsedBytes), collector.FormatBytes(n.QuotaBytes), pct, collector.FormatBytes(rem), extraNote)
 			exp := n.ExpireDate
 			if exp == "" {
 				exp = "--"
@@ -75,6 +80,9 @@ func RenderOverviewText(v model.OverviewView) string {
 		sb.WriteString("\n")
 	}
 
+	if v.ClientAccountingSince != "" {
+		fmt.Fprintf(&sb, "<i>客户端流量：按代理端口数据包统计，按日持久化，自 %s 起（UTC+8）。</i>\n", esc(v.ClientAccountingSince))
+	}
 	fmt.Fprintf(&sb, "<i>更新于 %s UTC+8（重启不丢统计）</i>", toCST(v.GeneratedAt).Format("15:04:05"))
 	return sb.String()
 }
@@ -119,8 +127,12 @@ func RenderNodeDetailText(v model.NodeDetailView) string {
 		formatBps(v.Node.RxBps+v.Node.TxBps), v.Node.ActiveConns)
 	if v.Node.QuotaBytes > 0 {
 		pct := float64(v.Node.UsedBytes) / float64(v.Node.QuotaBytes) * 100
-		fmt.Fprintf(&sb, "本周期：<code>%s</code> / <code>%s</code>（%.1f%% · 每月%d日重置）\n",
-			collector.FormatBytes(v.Node.UsedBytes), collector.FormatBytes(v.Node.QuotaBytes), pct, v.Node.ResetDay)
+		extraNote := ""
+		if v.Node.ExtraQuotaBytes > 0 {
+			extraNote = fmt.Sprintf(" · 含本期 +%s", formatGBShort(v.Node.ExtraQuotaBytes))
+		}
+		fmt.Fprintf(&sb, "本周期：<code>%s</code> / <code>%s</code>（%.1f%%%s · 每月%d日重置）\n",
+			collector.FormatBytes(v.Node.UsedBytes), collector.FormatBytes(v.Node.QuotaBytes), pct, extraNote, v.Node.ResetDay)
 	}
 	sb.WriteString("\n")
 
@@ -161,6 +173,9 @@ func RenderNodeDetailText(v model.NodeDetailView) string {
 		}
 	}
 
+	if v.ClientAccountingSince != "" {
+		fmt.Fprintf(&sb, "\n<i>客户端流量：本账期，按代理端口数据包统计，按日持久化，自 %s 起（UTC+8）。</i>", esc(v.ClientAccountingSince))
+	}
 	fmt.Fprintf(&sb, "\n<i>窗口: %s · 更新于 %s UTC+8</i>", esc(v.WindowLabel), toCST(v.GeneratedAt).Format("15:04:05"))
 	return sb.String()
 }
@@ -203,7 +218,14 @@ func RenderClientsOnlyText(list []model.ClientIPStat) string {
 		}
 		sb.WriteString("\n")
 	}
-	sb.WriteString("<i>说明：IP 消耗按增量持久化，重启不归零；无 Clash API 的节点仅记录活跃连接与归属地。</i>")
+	sb.WriteString("<i>说明：IP 消耗为本账期代理端口数据包流量，按日持久化（UTC+8）；↓客户端下载，↑客户端上传。")
+	for _, c := range list {
+		if c.AccountingSince != "" {
+			fmt.Fprintf(&sb, "自 %s 起。", esc(c.AccountingSince))
+			break
+		}
+	}
+	sb.WriteString("</i>")
 	return sb.String()
 }
 
@@ -226,4 +248,14 @@ func esc(s string) string {
 	s = strings.ReplaceAll(s, "<", "&lt;")
 	s = strings.ReplaceAll(s, ">", "&gt;")
 	return s
+}
+
+func formatGBShort(bytes int64) string {
+	const gbUnit = 1024.0 * 1024.0 * 1024.0
+	gb := float64(bytes) / gbUnit
+	if math.Abs(gb-math.Round(gb)) < 1e-6 {
+		return fmt.Sprintf("%.0f GB", math.Round(gb))
+	}
+	s := strings.TrimRight(strings.TrimRight(fmt.Sprintf("%.2f", gb), "0"), ".")
+	return s + " GB"
 }
